@@ -209,27 +209,33 @@ token 窗判。`hy4-flash-free` 特别：它**不受**这道估算门约束（�
 1,281,215 chars → 867,947 真实 tokens 仍 200），硬顶是真实 1,048,576 token 窗。
 给它套 94.2K 字符门会拒掉上游本来接受的请求。
 
-### 7.7 上游正在逐模型撤销这道门（2026-11-26 重测）
+### 7.7 这道门已被上游整体撤销（2026-11-27 结论）
 
-**不要假设这张门对"免费层"整体成立，它已经按模型开始消失。**
+**`promptGates` 现在是空表。上游已不再对任何免费 ID 施加 `at most 32000
+prompt tokens`。**
 
-`big-pickle` 已撤销：关掉本地门直打上游，940,000 字符连续 3 次 200，
-950,000 字符连续 3 次 400，且拒绝文案变成真实窗口口径：
+§7.1–7.6 记录的门是真实的，四个 ID 曾各二分两次、边界完全一致。但上游随后
+**逐个模型撤销**了它，而每一次撤销都只能通过**绕过本地门**才看得见——本地门
+在的情况下网关自己回 400，形状和上游一模一样，把"上游其实会服务"这个事实
+盖住了。
 
-```
-Your request resulted in more tokens than this model's maximum context length
-allows. Please reduce the length of the messages or run compaction.
-```
+2026-11-26 / 27 两次二分，均关闭本地门直打上游：
 
-——不再是 `at most 32000 prompt tokens` 那句。同日 `deepseek-v4.1-flash-free`
-仍 94,000 通过 / 95,000 拒绝，门还在。
+| ID | 通过 | 拒绝 |
+|---|---|---|
+| `big-pickle` | 940,000 字符（3 次连续 200） | 950,000（真实窗口文案） |
+| `deepseek-v4.1-flash-free` | 700,000 字符 / 446,475 tokens | 900,000 |
 
-**给网关的含义**：`promptGates` 里留着一条已经失效的门，就是拿本地 400 拒掉
-上游本来会服务的请求——正是 §7.4 要避免的失败模式，只是方向反了。所以每个免费
-ID 都需要周期性重二分，而不是沿用旧结论。
+`glm-5.3-flash-free` 与 `minimax-m3.1-flash-free` 已从上游目录消失。
 
-判"门是否还在"最快的一条：**看 400 文案**。带 `at most N prompt tokens` 的是
-字符门；带 `maximum context length allows` 的是真实窗口。
+判"门是否还在"只看 **400 文案**：
+
+- `at most N prompt tokens` ⇒ 字符门还在
+- `maximum context length allows` ⇒ 真实窗口，字符门已撤销
+
+**给网关的含义**：一条活过头的门，就是拿本地 400 拒掉上游本来会服务的请求——
+§7.4 要避免的失败模式，只是方向反了。所以默认**不设本地门**，让上游做权威；
+只有刚二分过、且确实在窗口以下就拒的 ID 才重新加行。
 
 ## 8. 真实配额（429 `FreeUsageLimitError`）
 

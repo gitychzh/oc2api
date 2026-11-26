@@ -70,28 +70,33 @@ type PromptGate struct {
 	Input int
 }
 
-// promptGates holds the measured character gate per upstream model ID.
+// promptGates holds a measured character gate per upstream model ID, for the
+// rare id that still has one. It is EMPTY on purpose: as of 2026-11-27 no free
+// id the gateway serves enforces the 32,000-prompt-token rule any more.
 //
-// Only the ids that were actually bisected appear here. The newer free ids are
-// deliberately absent: hy4-flash-free is not subject to this gate at all (it
-// answers to its real 1,048,576-token window, measured at 1,281,215 natural CJK
-// characters), and the remaining ids have never been bisected. Giving them the
-// 94,200-character ceiling would refuse prompts the upstream would have
-// accepted.
+// The rule was real when this table was written — four ids were bisected twice
+// and all four refused above ~94,200 characters. The upstream then withdrew it
+// model by model, and every withdrawal was only visible by bypassing this very
+// table: with the local gate in place the gateway answers 400 itself, which
+// looks identical to the upstream's refusal and hides the fact that the
+// upstream would now serve the request.
 //
-// The gate is per-model and the upstream has been removing it model by model,
-// so a row must be re-bisected rather than assumed. big-pickle was the first to
-// lose it: on 2026-11-26 it accepted 940,000 characters (three consecutive
-// 200s) and refused 950,000 with the real window message rather than the
-// 32,000-prompt-token one, so its row is gone. deepseek-v4.1-flash-free was
-// re-bisected the same day and still answers 400 above ~94,000 characters, so
-// it keeps the gate. An entry that outlives its gate refuses prompts the
-// upstream would serve, which is the failure this table exists to prevent.
-var promptGates = map[string]PromptGate{
-	"deepseek-v4.1-flash-free": {Chars: GatePromptChars, Context: 200_000},
-	"glm-5.3-flash-free":       {Chars: GatePromptChars, Context: 200_000},
-	"minimax-m3.1-flash-free":  {Chars: GatePromptChars, Context: 1_000_000},
-}
+// The 2026-11-26/27 bisections, each run with the local gate disabled so the
+// requests reached the upstream directly:
+//
+//	big-pickle        940,000 chars -> 200, 950,000 -> 400 (real-window wording)
+//	deepseek-v4.1     700,000 chars -> 200 (446k tokens), 900,000 -> 400
+//
+// Both refusals used "more tokens than this model's maximum context length
+// allows", not "at most 32000 prompt tokens", which is what distinguishes a
+// real window from the withdrawn character gate. glm-5.3-flash-free and
+// minimax-m3.1-flash-free have dropped out of the upstream catalogue entirely.
+//
+// An entry that outlives its gate refuses prompts the upstream would serve, so
+// the default is no local gate: the upstream is the authority, and a wrong row
+// here costs the client a request the upstream would have accepted. Re-add a
+// row only for an id that was just bisected and still refuses below the window.
+var promptGates = map[string]PromptGate{}
 
 // PromptGateFor returns the measured gate for model, tolerating an
 // "opencode/" provider prefix the way the upstream catalogue does. The zero
