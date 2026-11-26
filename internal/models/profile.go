@@ -72,14 +72,22 @@ type PromptGate struct {
 
 // promptGates holds the measured character gate per upstream model ID.
 //
-// Only the four ids that were actually bisected appear here. The newer free
-// ids are deliberately absent: hy4-flash-free is not subject to this gate at
-// all (it answers to its real 1,048,576-token window, measured at 1,281,215
-// natural CJK characters), and the remaining ids have never been bisected.
-// Giving them the 94,200-character ceiling would refuse prompts the upstream
-// would have accepted.
+// Only the ids that were actually bisected appear here. The newer free ids are
+// deliberately absent: hy4-flash-free is not subject to this gate at all (it
+// answers to its real 1,048,576-token window, measured at 1,281,215 natural CJK
+// characters), and the remaining ids have never been bisected. Giving them the
+// 94,200-character ceiling would refuse prompts the upstream would have
+// accepted.
+//
+// The gate is per-model and the upstream has been removing it model by model,
+// so a row must be re-bisected rather than assumed. big-pickle was the first to
+// lose it: on 2026-11-26 it accepted 940,000 characters (three consecutive
+// 200s) and refused 950,000 with the real window message rather than the
+// 32,000-prompt-token one, so its row is gone. deepseek-v4.1-flash-free was
+// re-bisected the same day and still answers 400 above ~94,000 characters, so
+// it keeps the gate. An entry that outlives its gate refuses prompts the
+// upstream would serve, which is the failure this table exists to prevent.
 var promptGates = map[string]PromptGate{
-	"big-pickle":               {Chars: GatePromptChars, Context: 262_139, Input: 261_000},
 	"deepseek-v4.1-flash-free": {Chars: GatePromptChars, Context: 200_000},
 	"glm-5.3-flash-free":       {Chars: GatePromptChars, Context: 200_000},
 	"minimax-m3.1-flash-free":  {Chars: GatePromptChars, Context: 1_000_000},

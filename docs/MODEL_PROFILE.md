@@ -36,7 +36,7 @@
 
 | id | context | output | 字符门 | reasoning efforts | 备注 |
 |---|---|---|---|---|---|
-| `big-pickle` | 262,139 | 32,000 | 94,200 | —（无档位） | 目录写 200000/160000，**实测已过期**；见 §5 |
+| `big-pickle` | 262,139 | 32,000 | **已取消**（2026-11-26） | —（无档位） | 目录写 200000/160000，**实测已过期**；见 §5 |
 | `deepseek-v4.1-flash-free` | 200,000 | 32,000 | 94,200 | low/high/max | |
 | `glm-5.3-flash-free` | 200,000 | 32,000 | 94,200 | low/high/max | |
 | `minimax-m3.1-flash-free` | 1,000,000 | 512,000 | 94,200 | low/medium/high/xhigh/max | |
@@ -86,6 +86,36 @@
 
 响应 id 可见三类后端（`chatcmpl-…` / `mai-api-…` / 纯 hex）。宣称 303K 会让约
 三分之二的请求落到小窗口后端后失败，且先烧了配额。
+
+### 5.1 字符门已取消（2026-11-26 重测）
+
+`big-pickle` **不再受 94.2K 字符门约束**，它现在答的是真实窗口。
+
+二分结果（关掉本地门、直接打上游，每个尺寸重复 3 次）：
+
+| 输入 chars | 结果 | 计费 prompt tokens |
+|---|---|---|
+| 850,000 | 200 ×2 | ~548,000 |
+| 900,000 | 200 ×2 | — |
+| 910,000 / 920,000 / 930,000 / 940,000 | 200 | — |
+| 950,000 | 400 ×3 | — |
+
+拒绝文案也换了形状：
+
+```
+Your request resulted in more tokens than this model's maximum context length
+allows. Please reduce the length of the messages or run compaction.
+```
+
+这句是**真实窗口**的口径，不再是 `at most 32000 prompt tokens` 那句字符门文案。
+所以门是消失了，不是放宽了。
+
+内容完整性用针刺法验过：把 `NEEDLE-xxxx` 放在 800,000 字符的**末尾**，模型在
+`reasoning_content` 里原样引出了它，说明没有静默截断。
+
+**同日对照**：`deepseek-v4.1-flash-free` 仍是 94,000 通过 / 95,000 拒绝，且 400
+里没有本地 `[opencode2api]` 后缀——它的门还在。**字符门是逐模型撤销的，不能
+按"免费层"整体推断。**
 
 ## 6. hy4-flash-free：不走字符门的新一代
 

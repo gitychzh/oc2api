@@ -204,10 +204,32 @@ messages / 超出量），并把"compacts below"改成**可达**的 32000 ——
 
 ### 7.6 边界
 
-`promptGates` 只收录真正二分过的 4 个 ID。没测过的留空 = 不启用字符门，仍只按
+`promptGates` 只收录真正二分过的 ID。没测过的留空 = 不启用字符门，仍只按
 token 窗判。`hy4-flash-free` 特别：它**不受**这道估算门约束（实测自然中文
 1,281,215 chars → 867,947 真实 tokens 仍 200），硬顶是真实 1,048,576 token 窗。
 给它套 94.2K 字符门会拒掉上游本来接受的请求。
+
+### 7.7 上游正在逐模型撤销这道门（2026-11-26 重测）
+
+**不要假设这张门对"免费层"整体成立，它已经按模型开始消失。**
+
+`big-pickle` 已撤销：关掉本地门直打上游，940,000 字符连续 3 次 200，
+950,000 字符连续 3 次 400，且拒绝文案变成真实窗口口径：
+
+```
+Your request resulted in more tokens than this model's maximum context length
+allows. Please reduce the length of the messages or run compaction.
+```
+
+——不再是 `at most 32000 prompt tokens` 那句。同日 `deepseek-v4.1-flash-free`
+仍 94,000 通过 / 95,000 拒绝，门还在。
+
+**给网关的含义**：`promptGates` 里留着一条已经失效的门，就是拿本地 400 拒掉
+上游本来会服务的请求——正是 §7.4 要避免的失败模式，只是方向反了。所以每个免费
+ID 都需要周期性重二分，而不是沿用旧结论。
+
+判"门是否还在"最快的一条：**看 400 文案**。带 `at most N prompt tokens` 的是
+字符门；带 `maximum context length allows` 的是真实窗口。
 
 ## 8. 真实配额（429 `FreeUsageLimitError`）
 
