@@ -132,10 +132,15 @@ UA、工具集、AGENTS 附录单独都不是判别项。**`Today's date:` 停�
 反例（都踩过）：
 
 - 匿名目录的 `cost` 字段是**嵌套对象**，而且**付费条目也全是 0**，不能用来判免费。
-- 目录总数 ≠ 免费模型数。匿名视图实测 86 条里只有 12 条免费。
+- 目录总数 ≠ 免费模型数。匿名视图实测 110 条里只有 11 条免费（10 个 `-free`
+  加 `big-pickle`，2026-11-27）。
 
 目录本身可以匿名查（`GET {upstream.anonymous}/v1/models`，`Bearer public`，
-不经网关），GET 不烧额度。
+不经网关），GET 不烧额度。v2 的 `/v1/models` 每个条目都带 `api` 协议表
+（`chat-completions` / `responses` / `messages` / `systemone`），这是前端的
+实时目录；`models.opencode.ai/api.json` 只是 provider 快照，会落后。网关以
+`/v1/models` 的 `api` 覆盖 `api.json` 的协议判断，因此 `jev-1.13-free` 这类
+只出现在实时目录里的 SystemOne 决策模型不会再被丢掉。
 
 ## 7. prompt 字符门（400）——最容易被误判的一道
 
@@ -301,7 +306,40 @@ per-IP 配额不可能在同一秒级窗口命中多家运营商。此时不应�
 它是**估算，不是账单**：`estimated: true` 就是给读者看的。要精确账单只有
 `stream: false` 一条路。
 
-## 10. 复现与验证
+## 10. 多模态与内联图片（400）
+
+免费层**支持多模态**（2026-11-29 活体实测：deepseek-v4.1-flash-free 经 chat 与
+Anthropic 两条车道对同一张图给出一致的图像描述）。事实与边界：
+
+### 10.1 上游的图片解码面
+
+- 只解码 **webp / png / jpeg / gif** 四种容器，错误文案即
+  `unsupported image. Please make sure your image is valid and has one of the
+  following formats: webp, png, jpeg, and gif`。
+- **嗅探字节，不信任声明的 media_type**：webp 字节冒名 `image/png` → 200；
+  `application/octet-stream` 头 → 422 `Input should be a valid string`（另一
+  形状，走的是 URI 解析而不是图片解码）。因此网关**不必也不应**改写声明类型。
+- **大小不敏感**：19 MB PNG、5 MB JPEG 均过（经网关 chat 车道，base64 data URI）。
+- URL 型 `image_url`：上游代为抓取；不可达或非图片 MIME → 400
+  `Failed to download one or more images`（与解码失败**不同形**，可据此区分）。
+
+### 10.2 网关的本地图片门
+
+`internal/protocol/image_gate.go` 在 body 发出前对**内联 base64 图**做魔数嗅探
+（Chat `image_url` data URI、Responses `input_image`、Anthropic `source.base64`
+含 `tool_result` 内的图；URL 型不拦，留给上游抓取）。heic/avif/bmp/tiff/损坏
+字节 → **本地 400**，文案标明实际检测到的容器与上游接受集。与 §7.4 同理：
+本地拒不占出口尝试、不烧配额；上游那 400 只有等一整轮出口往返才看得见。
+
+判别：本地门 400 文案以 `prepare … upstream request: messages[i]: inline image
+is …` 开头，毫秒级返回；上游的 400 原样透传、秒级。只看图片前 96 个 base64
+字符（≤72 字节），**不读消息文本**，不越日志红线。
+
+历史上 24h 内 4 例上游 `unsupported image` 全部是客户端送来了上游不可解码的
+字节（手机相机 HEIC / 损坏截图一类），不是模型视觉能力问题——报
+"vision 不匹配"是误判。
+
+## 11. 复现与验证
 
 改动涉及免费层时，最小验证集：
 

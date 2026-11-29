@@ -20,6 +20,12 @@ func PrepareRequest(from, to Protocol, input map[string]any, upstreamURL string)
 	if err != nil {
 		return nil, err
 	}
+	// Local inline-image gate: reject image bytes the upstream cannot decode
+	// before the body leaves through a proxy exit (see image_gate.go). Only
+	// the payload's first bytes are inspected, never the message text.
+	if err := validateInlineImages(to, output); err != nil {
+		return nil, err
+	}
 	if to == Responses {
 		// The bridge already floors converted bodies; a same-protocol body is
 		// a clone of the client's and needs the same guard.
