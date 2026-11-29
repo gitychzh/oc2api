@@ -12,7 +12,8 @@
 
 | 事实 | 来源 |
 |---|---|
-| 模型目录（限额、能力、推理档位） | `https://models.opencode.ai/api.json`（provider `opencode`） |
+| 模型目录（provider 快照） | `https://models.opencode.ai/api.json`（provider `opencode`） |
+| 模型目录（实时协议/限额） | `{upstream}/v1/models` 的 `api` / `limit` / `capabilities`（v2 前端形状；网关优先） |
 | token 估算 `round(len/4)` | OpenCode CLI `packages/core/src/util/token.ts`（`CHARS_PER_TOKEN = 4`） |
 | 自动压缩阈值 | CLI `packages/core/src/session/compaction.ts`（`calculateCeiling`） |
 | 输出预算 | CLI `packages/core/src/session/model-request.ts`（`outputLimit`） |
@@ -38,20 +39,24 @@
 |---|---|---|---|---|---|
 | `big-pickle` | 262,139 | 32,000 | **已取消**（2026-11-26） | —（无档位） | 目录写 200000/160000，**实测已过期**；见 §5 |
 | `deepseek-v4.1-flash-free` | 200,000 | 32,000 | **已取消**（2026-11-27） | low/high/max | |
-| `glm-5.3-flash-free` | 200,000 | 32,000 | 已下架 | low/high/max | 上游目录已移除 |
-| `minimax-m3.1-flash-free` | 1,000,000 | 512,000 | 已下架 | low/medium/high/xhigh/max | 上游目录已移除 |
 | `hy4-flash-free` | 1,048,576（input 983,040） | 65,536 | **不启用** | none/high | **不受**字符门约束，见 §6 |
 | `mimo-v2.6-flash-free` | 200,000 | 32,000 | 未测 | —（无档位） | 不支持 structured output |
-| `longcat-2.5-free` | 1,000,000 | 262,144 | 未测 | —（仅 toggle） | 不支持 temperature |
 | `iceman-free` | 262,144 | 131,072 | 未测 | —（无档位） | 流式不吐独立 reasoning delta |
-| `inkling-2-small-free` | 1,048,576 | 131,072 | 未测 | none/minimal/low/medium/high/max | `none` 可关思考 |
 | `beam-free` | 1,048,576 | 131,072 | 未测 | low/medium/high/xhigh/max | |
 | `flint-40b-free` | 262,144 | 65,536 | 未测 | low/medium/high/xhigh/max | |
-| `nemotron-3.5-super-vl-free` | 1,048,576 | 131,072 | 未测 | none/minimal/low/medium/high/xhigh | 无 max 档 |
+| `nemotron-3.5-super-vl-free` | 1,048,576（input 1,048,576） | 131,072 | 未测 | none/minimal/low/medium/high/xhigh | 无 max 档 |
 | `nemotron-3.5-lightning-free` | 262,144 | 262,144 | 未测 | —（无档位） | |
+| `seaglass-alpha-free` | 1,048,576 | 131,072 | 未测 | minimal/low/medium/high/xhigh/max | 2026-11-27 新入目录 |
+| `jev-1.13-free` | 64,000 | — | 未测 | —（无档位） | 仅 SystemOne 决策端点；不支持 chat/tools |
 
 **"未测"= 网关不启用字符门**，只按 token 窗判。给没测过的模型套 94,200 会拒掉
 上游本来接受的请求。
+
+`jev-1.13-free` 是 `type: decision` 的 SystemOne 模型，走 `/v1/systemone`，
+不是 chat 模型；把它发给 `/v1/chat/completions` 会被网关本地 400 拒绝。
+
+已下架（2026-11-27 不在实时目录）：`glm-5.3-flash-free`、
+`minimax-m3.1-flash-free`、`longcat-2.5-free`、`inkling-2-small-free`。
 
 ## 4. 免费层字符门（四模型同门）
 
@@ -155,8 +160,8 @@ output，仅实际生成时约束）。
 
 - `big-pickle` 只有 `reasoning: {supported: true}`，**没有** efforts 数组 →
   客户端渲染不出调节项，模型按自身上限推理。
-- `deepseek-v4.1-flash-free` / `glm-5.3-flash-free` 声明了
-  `effort: ["low","high","max"]`，客户端才有调节项。
+- `deepseek-v4.1-flash-free` / `beam-free` 声明了
+  `effort: ["low","high","max"]`（beam 为 `low..max`），客户端才有调节项。
 
 **给不声明档位的模型转发 `reasoning_effort`，等于对客户端撒谎**，还可能被上游
 当成降低强度的指令。本仓库的 `reasoning.effort_by_model` 与

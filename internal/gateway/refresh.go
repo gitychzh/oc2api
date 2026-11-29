@@ -9,6 +9,7 @@ import (
 
 	"opencode2api/internal/config"
 	modelcatalog "opencode2api/internal/models"
+	wire "opencode2api/internal/protocol"
 )
 
 const (
@@ -171,6 +172,7 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 	}
 	defer g.refreshMu.Unlock()
 	var zen, goModels []string
+	var zenListing, goListing *modelcatalog.ModelListing
 	var capabilities modelcatalog.Capabilities
 	var capabilitiesErr error
 	var wg sync.WaitGroup
@@ -178,13 +180,19 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 	go func() {
 		defer wg.Done()
 		if g.cfg.ZenOAuth == nil {
-			zen = g.refreshZen(ctx)
+			zenListing = g.refreshZen(ctx)
+			if zenListing != nil {
+				zen = zenListing.Models
+			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		if g.cfg.GoOAuth == nil {
-			goModels = g.refreshTier(ctx, g.cfg.Upstream.Go, g.goNodes)
+			goListing = g.refreshTier(ctx, g.cfg.Upstream.Go, g.goNodes)
+			if goListing != nil {
+				goModels = goListing.Models
+			}
 		}
 	}()
 	go func() {
@@ -200,6 +208,12 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 	if capabilitiesErr != nil {
 		g.logger.Warn("OpenCode capability catalog refresh failed", "component", "models", "event", "capability_refresh_failed", "error", capabilitiesErr)
 	}
+	// The live /v1/models list is the frontend's catalog and is newer than the
+	// api.json provider snapshot. Overlay it for the tiers that listed
+	// successfully so a model api.json has not seen yet still gets its protocol
+	// and metadata.
+	mergeModelListing(&capabilities, config.TierZen, zenListing)
+	mergeModelListing(&capabilities, config.TierGo, goListing)
 	if g.cfg.GoOAuth != nil {
 		goModels = g.seedOAuthCatalog(&capabilities, config.TierGo)
 	}
@@ -215,6 +229,50 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 			}
 		}
 		g.logger.Info("model catalog refreshed", "component", "models", "event", "catalog_refreshed", "models", len(g.catalog.List()))
+	}
+}
+
+// mergeModelListing overlays a live /v1/models listing onto the api.json
+// capabilities for one tier. The live list is authoritative for the models it
+// contains: a model missing from api.json still gets its protocol, and a
+// protocol change wins. Metadata is merged only when api.json produced a
+// metadata snapshot, because ReplaceWithCapabilities replaces metadata as a
+// whole; a failed api.json fetch must leave the previous metadata intact.
+func mergeModelListing(capabilities *modelcatalog.Capabilities, tier config.Tier, listing *modelcatalog.ModelListing) {
+	if listing == nil || (len(listing.Protocols) == 0 && len(listing.Unsupported) == 0 && len(listing.Metadata) == 0) {
+		return
+	}
+	if capabilities.Protocols == nil {
+		capabilities.Protocols = make(map[config.Tier]map[string]wire.Protocol)
+	}
+	if capabilities.Protocols[tier] == nil {
+		capabilities.Protocols[tier] = make(map[string]wire.Protocol)
+	}
+	if capabilities.Unsupported == nil {
+		capabilities.Unsupported = make(map[config.Tier]map[string]bool)
+	}
+	if capabilities.Unsupported[tier] == nil {
+		capabilities.Unsupported[tier] = make(map[string]bool)
+	}
+	for model, protocol := range listing.Protocols {
+		capabilities.Protocols[tier][model] = protocol
+		delete(capabilities.Unsupported[tier], model)
+	}
+	for model := range listing.Unsupported {
+		if _, ok := listing.Protocols[model]; ok {
+			continue
+		}
+		delete(capabilities.Protocols[tier], model)
+		capabilities.Unsupported[tier][model] = true
+	}
+	if capabilities.Metadata == nil {
+		return
+	}
+	if capabilities.Metadata[tier] == nil {
+		capabilities.Metadata[tier] = make(map[string]modelcatalog.Metadata)
+	}
+	for model, metadata := range listing.Metadata {
+		capabilities.Metadata[tier][model] = metadata
 	}
 }
 
@@ -268,9 +326,9 @@ func (g *Gateway) refreshProtocolCapabilities(ctx context.Context) (modelcatalog
 
 // refreshZen lists the Zen models with the Zen keys and, when that fails and
 // the anonymous tier is enabled, with the public credential instead.
-func (g *Gateway) refreshZen(ctx context.Context) []string {
-	if models := g.refreshTier(ctx, g.cfg.Upstream.Zen, g.zenNodes); models != nil {
-		return models
+func (g *Gateway) refreshZen(ctx context.Context) *modelcatalog.ModelListing {
+	if listing := g.refreshTier(ctx, g.cfg.Upstream.Zen, g.zenNodes); listing != nil {
+		return listing
 	}
 	if !g.cfg.Anonymous {
 		return nil
@@ -281,7 +339,7 @@ func (g *Gateway) refreshZen(ctx context.Context) []string {
 // refreshAnonymousTier lists models with the public credential, one anonymous
 // node per attempt: one pass over the nodes, or up to retry.max_attempts
 // attempts when #pool transports exist. base only labels the logs.
-func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []string {
+func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) *modelcatalog.ModelListing {
 	if !g.anonymous.AllowAttempt() {
 		// The breaker is open, or its half-open probe is already running:
 		// refreshing now would only add to the block. Keeping nil leaves the
@@ -304,23 +362,23 @@ func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []strin
 			break
 		}
 		refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		var models []string
+		var listing modelcatalog.ModelListing
 		var status int
 		var err error
 		// List models on the configured v2 /inference origin; the v1 fallback
 		// is retired (see anonymousUpstreams).
 		for _, upstream := range g.anonymousUpstreams() {
-			models, status, err = modelcatalog.FetchModels(refreshCtx, node.proxy.client, upstream, anonymousZenKey)
+			listing, status, err = modelcatalog.FetchModelListing(refreshCtx, node.proxy.client, upstream, anonymousZenKey)
 			if err == nil || isProxyFailure(err) {
 				break
 			}
 		}
 		g.syncProxyResult(refreshCtx, node.proxy, status, err)
 		cancel()
-		if err == nil {
+		if err == nil && len(listing.Models) > 0 {
 			g.anonymous.MarkSuccess(node)
 			g.anonymous.NoteSuccess()
-			return models
+			return &listing
 		}
 		g.anonymous.MarkFailure(node, nil, err)
 		g.logger.Debug("anonymous model catalog refresh attempt failed", "component", "models", "event", "anonymous_refresh_attempt_failed", "upstream", config.RedactURL(base), "attempt", attempt, "proxy", config.RedactURL(node.proxy.name), "error", err)
@@ -333,7 +391,7 @@ func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []strin
 // proxy. The catalog is what makes free models discoverable at all, so with
 // the WARP switch on it must not depend on a working proxy pool. One lease per
 // attempt; the pool learns about a blocked exit through Report.
-func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []string {
+func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) *modelcatalog.ModelListing {
 	limit := max(g.cfg.Retry.MaxAttempts, 1)
 	for attempt := 1; attempt <= limit; attempt++ {
 		refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -353,10 +411,10 @@ func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []strin
 			return nil
 		}
 		egress := "warp:" + lease.EgressKey()
-		var listed []string
+		var listing modelcatalog.ModelListing
 		var status int
 		for _, upstream := range g.anonymousUpstreams() {
-			listed, status, err = modelcatalog.FetchModels(refreshCtx, owned.regular, upstream, anonymousZenKey)
+			listing, status, err = modelcatalog.FetchModelListing(refreshCtx, owned.regular, upstream, anonymousZenKey)
 			if err == nil || isProxyFailure(err) {
 				break
 			}
@@ -366,9 +424,9 @@ func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []strin
 		}
 		owned.close()
 		cancel()
-		if err == nil {
+		if err == nil && len(listing.Models) > 0 {
 			g.anonymous.NoteSuccess()
-			return listed
+			return &listing
 		}
 		g.logger.Debug("anonymous model catalog refresh attempt failed", "component", "models", "event", "anonymous_refresh_attempt_failed", "upstream", config.RedactURL(base), "attempt", attempt, "proxy", egress, "error", err)
 	}
@@ -379,7 +437,7 @@ func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []strin
 // refreshTier lists the models at base with up to retry.max_attempts keys
 // from nodes, updating proxy health and key cooldowns after every attempt. It
 // returns nil when the pool has no keys or every attempt fails.
-func (g *Gateway) refreshTier(ctx context.Context, base string, nodes *upstreamNodes) []string {
+func (g *Gateway) refreshTier(ctx context.Context, base string, nodes *upstreamNodes) *modelcatalog.ModelListing {
 	cursor := nodes.Cursor()
 	for attempt := 0; attempt < g.cfg.Retry.MaxAttempts; attempt++ {
 		node := cursor.Next()
@@ -392,12 +450,12 @@ func (g *Gateway) refreshTier(ctx context.Context, base string, nodes *upstreamN
 			cancel()
 			return nil
 		}
-		models, status, err := modelcatalog.FetchModels(refreshCtx, proxy.client, base, node.key)
+		listing, status, err := modelcatalog.FetchModelListing(refreshCtx, proxy.client, base, node.key)
 		g.syncProxyResult(refreshCtx, proxy, status, err)
 		cancel()
 		if err == nil {
 			nodes.MarkSuccess(node)
-			return models
+			return &listing
 		}
 		nodes.MarkFailure(node, nil, err)
 		g.logger.Debug("model catalog refresh attempt failed", "component", "models", "event", "refresh_attempt_failed", "upstream", config.RedactURL(base), "attempt", attempt+1, "error", err)

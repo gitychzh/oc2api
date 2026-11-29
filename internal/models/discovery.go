@@ -304,21 +304,107 @@ func protocolForSDK(npm string) (wire.Protocol, bool) {
 	}
 }
 
-type modelsResponse struct {
-	Data []struct {
-		ID string `json:"id"`
-	} `json:"data"`
+// ModelListing is the rich model list served by /v1/models on both lanes. It
+// is the frontend's live catalog: every entry carries the API protocols the
+// model is served through, plus its limits and capabilities. It is the
+// authoritative source for models that api.json has not caught up with (the
+// System One decision models, for example), so discovery must not reduce it to
+// IDs alone.
+type ModelListing struct {
+	Models      []string
+	Protocols   map[string]wire.Protocol
+	Unsupported map[string]bool
+	Metadata    map[string]Metadata
 }
 
-// FetchModels lists the model IDs at baseURL's /v1/models with key, sending
-// the v1 or v2 User-Agent that matches the lane. It also returns the HTTP
-// status, 0 when no response arrived, so callers can judge the proxy. An empty
-// list is an error.
-func FetchModels(ctx context.Context, client *http.Client, baseURL, key string) ([]string, int, error) {
+type modelsResponse struct {
+	Data []listedModel `json:"data"`
+}
+
+type listedModel struct {
+	ID             string                     `json:"id"`
+	RecommendedAPI string                     `json:"recommended_api"`
+	API            map[string]json.RawMessage `json:"api"`
+	Limit          *capabilityModelLimit      `json:"limit"`
+	Modalities     *capabilityModelModalities `json:"modalities"`
+	Capabilities   *listedCapabilities        `json:"capabilities"`
+}
+
+type listedCapabilities struct {
+	Tools struct {
+		Supported bool `json:"supported"`
+	} `json:"tools"`
+	Reasoning struct {
+		Supported bool `json:"supported"`
+	} `json:"reasoning"`
+	StructuredOutput bool `json:"structured_output"`
+}
+
+func (m *listedModel) metadata() Metadata {
+	md := Metadata{}
+	if m.Capabilities != nil {
+		md.ToolCall = m.Capabilities.Tools.Supported
+		md.Reasoning = m.Capabilities.Reasoning.Supported
+		md.StructuredOutput = m.Capabilities.StructuredOutput
+	}
+	if m.Modalities != nil {
+		md.InputModalities = m.Modalities.Input
+		md.OutputModalities = m.Modalities.Output
+	}
+	if m.Limit != nil {
+		md.ContextWindow = m.Limit.Context
+		md.MaxInput = m.Limit.Input
+		md.MaxOutput = m.Limit.Output
+	}
+	return md
+}
+
+// protocolForAPI maps a /v1/models API name to a wire protocol. API names the
+// gateway cannot speak (generate-content, interactions, images, live,
+// embeddings, videos, transcriptions) report false and stay unsupported.
+func protocolForAPI(name string) (wire.Protocol, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "chat-completions":
+		return wire.Chat, true
+	case "responses":
+		return wire.Responses, true
+	case "messages":
+		return wire.Anthropic, true
+	case "systemone":
+		return wire.SystemOne, true
+	default:
+		return "", false
+	}
+}
+
+// protocol picks the model's wire protocol: the recommended API first, then
+// any supported API. The current catalog advertises at most one supported API
+// per model; the fixed order only keeps the choice deterministic if that
+// changes.
+func (m *listedModel) protocol() (wire.Protocol, bool) {
+	if protocol, ok := protocolForAPI(m.RecommendedAPI); ok {
+		return protocol, true
+	}
+	for _, name := range []string{"messages", "responses", "chat-completions", "systemone"} {
+		if _, ok := m.API[name]; ok {
+			return protocolForAPI(name)
+		}
+	}
+	return "", false
+}
+
+// FetchModelListing reads the rich /v1/models payload at baseURL, sending the
+// v1 or v2 User-Agent that matches the lane. It also returns the HTTP status, 0
+// when no response arrived, so callers can judge the proxy. An empty list is an
+// error.
+func FetchModelListing(ctx context.Context, client *http.Client, baseURL, key string) (ModelListing, int, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmed+"/v1/models", nil)
 	if err != nil {
-		return nil, 0, err
+		return ModelListing{}, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	if IsV1Upstream(trimmed) {
@@ -327,27 +413,56 @@ func FetchModels(ctx context.Context, client *http.Client, baseURL, key string) 
 		req.Header.Set("User-Agent", httpx.V2UserAgent())
 	}
 	req.Header.Set("x-opencode-client", "cli")
+	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return ModelListing{}, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return nil, resp.StatusCode, fmt.Errorf("models endpoint returned HTTP %d", resp.StatusCode)
+		return ModelListing{}, resp.StatusCode, fmt.Errorf("models endpoint returned HTTP %d", resp.StatusCode)
 	}
 	var payload modelsResponse
-	dec := json.NewDecoder(io.LimitReader(resp.Body, 8<<20))
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 16<<20))
 	if err := dec.Decode(&payload); err != nil {
-		return nil, resp.StatusCode, err
+		return ModelListing{}, resp.StatusCode, err
 	}
-	models := make([]string, 0, len(payload.Data))
+	listing := ModelListing{
+		Models:      make([]string, 0, len(payload.Data)),
+		Protocols:   make(map[string]wire.Protocol, len(payload.Data)),
+		Unsupported: make(map[string]bool, len(payload.Data)),
+		Metadata:    make(map[string]Metadata, len(payload.Data)),
+	}
 	for _, item := range payload.Data {
-		if item.ID != "" {
-			models = append(models, item.ID)
+		if item.ID == "" {
+			continue
 		}
+		listing.Models = append(listing.Models, item.ID)
+		// Older or minimal listings can carry IDs only. Treat those as an
+		// ID-only view and leave protocol/metadata discovery to api.json rather
+		// than marking every model unsupported.
+		if item.RecommendedAPI == "" && len(item.API) == 0 && item.Limit == nil && item.Capabilities == nil && item.Modalities == nil {
+			continue
+		}
+		if protocol, ok := item.protocol(); ok {
+			listing.Protocols[item.ID] = protocol
+		} else {
+			listing.Unsupported[item.ID] = true
+		}
+		listing.Metadata[item.ID] = item.metadata()
 	}
-	if len(models) == 0 {
-		return nil, resp.StatusCode, errors.New("models endpoint returned an empty list")
+	if len(listing.Models) == 0 {
+		return ModelListing{}, resp.StatusCode, errors.New("models endpoint returned an empty list")
 	}
-	return models, resp.StatusCode, nil
+	return listing, resp.StatusCode, nil
+}
+
+// FetchModels lists the model IDs at baseURL's /v1/models with key. It is the
+// ID-only view of FetchModelListing.
+func FetchModels(ctx context.Context, client *http.Client, baseURL, key string) ([]string, int, error) {
+	listing, status, err := FetchModelListing(ctx, client, baseURL, key)
+	if err != nil {
+		return nil, status, err
+	}
+	return listing.Models, status, nil
 }
