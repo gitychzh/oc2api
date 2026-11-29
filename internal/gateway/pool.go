@@ -630,6 +630,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 			ResponseHeaderTimeout: responseHeaderTimeout,
 			IdleConnTimeout:       transport.IdleConnTimeout,
 			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+			MaxConnsPerHost:       cfg.MaxConnsPerHost,
 			DisableKeepAlives:     isPool,
 		})
 		if err != nil {
