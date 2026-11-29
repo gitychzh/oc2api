@@ -545,7 +545,12 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 				meta.Tier = string(config.TierZen)
 			}
 			bufferRetryResponse(lastResponse)
-			req, err := upstreamRequest(ctx, baseURL, protocol, preparedBodies[index], ids, anonymousZenKey)
+			// Mint a one-time session for this upstream attempt: the free tier
+			// consumes x-opencode-session on first use and answers a replay with
+			// HTTP 429 "Free usage limit reached", so re-sending the same
+			// session across proxies burns exits for no reason.
+			attemptIDs := ids.FreshAttemptSession()
+			req, err := upstreamRequest(ctx, baseURL, protocol, preparedBodies[index], attemptIDs, anonymousZenKey)
 			if err != nil {
 				return nil, err, attempts
 			}

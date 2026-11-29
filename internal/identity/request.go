@@ -102,6 +102,21 @@ func DeriveRequestIDs(r *http.Request, body map[string]any, scope string) Reques
 	}
 }
 
+// FreshAttemptSession returns a copy of ids with a freshly minted one-time
+// Session and ChildSession. The anonymous free tier consumes x-opencode-session
+// on first use and answers a replay with HTTP 429 "Free usage limit reached",
+// so every upstream attempt in the anonymous retry walk must mint a new session
+// instead of re-sending the one a previous attempt already consumed.
+// Request/Message/Project/ParentSession are kept: they identify this logical
+// request to the gateway and to monitoring, not the upstream affinity session.
+func (ids RequestIDs) FreshAttemptSession() RequestIDs {
+	ids.Session = CanonicalSessionID(RandomID("sess", 16))
+	if ids.ChildSession != "" {
+		ids.ChildSession = CanonicalSessionID(RandomID("sess", 16))
+	}
+	return ids
+}
+
 // scopedSessionID keeps an official client-minted session verbatim and
 // re-encodes every other signal within the caller's scope.
 func scopedSessionID(scope, signal string) string {

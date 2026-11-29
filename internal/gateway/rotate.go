@@ -263,8 +263,13 @@ func (r *rotator) finish(name, detail, newIP string, ok bool) {
 		// the budget restarts rather than staying spent for the rest of the day.
 		st.tokens = 0
 		st.requests = 0
-		st.triggered = false
 	}
+	// Whether the rotation succeeded or failed, clear the triggered flag so the
+	// exit can attempt rotation again on the next budget crossing or hard 429.
+	// A failed rotation (unchanged IP, timeout, agent refusal) must not leave
+	// the exit permanently cordoned — the rotateMinInterval floor in
+	// startRotation already prevents a retry storm.
+	st.triggered = false
 	r.mu.Unlock()
 	r.save()
 }
