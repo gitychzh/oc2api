@@ -237,6 +237,27 @@ func (r *rotator) noteHardQuota(name string, retryAfter time.Duration, hasRetryA
 	return true, "hard 429 (no Retry-After)"
 }
 
+// clearTrigger releases the trigger flag left behind when startRotation's
+// min-interval floor vetoes a rotation.
+//
+// noteHardQuota and noteOutcome set triggered before startRotation runs, but
+// reserve() can veto the rotation because the exit rotated less than
+// rotateMinInterval ago. Without this release the flag stays set with no
+// rotation in flight: noteHardQuota early-returns on triggered, the budget
+// path is gated on it too, and only finish() (which requires a rotation to
+// have run) or the UTC-day roll can clear it. The exit is then cordoned for
+// the rest of the window — every later 429 on a rotatable IP is silently
+// dropped and the router never reboots again until midnight.
+func (r *rotator) clearTrigger(name string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.roll(name, r.now())
+	st.triggered = false
+}
+
 // begin marks a rotation as running. Returns false when one already is.
 func (r *rotator) begin(name string) bool {
 	r.mu.Lock()
@@ -669,6 +690,13 @@ func (g *Gateway) startRotation(name, trigger string) {
 	// The floor between rotations is checked here rather than inside the
 	// goroutine so a burst of 429s from concurrent requests starts one reboot.
 	if !g.rotator.reserve(name, g.rotateMinInterval) {
+		// The floor vetoed this rotation, but the caller already set the
+		// trigger flag (noteHardQuota / noteOutcome). Release it, or the exit
+		// stays cordoned until the UTC window rolls: no later 429 or budget
+		// crossing can rotate it again even after the floor expires. The
+		// rotation itself stays floored — reserve is still the only path to
+		// begin() — so this cannot become a reboot storm.
+		g.rotator.clearTrigger(name)
 		return
 	}
 	timeout := g.rotateTimeout
