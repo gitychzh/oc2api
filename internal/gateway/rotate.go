@@ -579,7 +579,20 @@ func (r *rotator) load() {
 		}
 		st.tokens = persisted.Tokens
 		st.requests = persisted.Requests
-		st.triggered = persisted.Triggered
+		// A trigger is a REQUEST to rotate, not state. It is set by
+		// noteHardQuota/noteOutcome and cleared by finish() once the rotation
+		// it asked for has run — or by the UTC-day roll. Restoring it across a
+		// restart cordons the exit with no rotation in flight: noteHardQuota
+		// early-returns on triggered, the budget path is gated on it too, and
+		// finish() (the only other clearer) needs a rotation that can no
+		// longer start because triggered blocks it. The exit then silently
+		// drops every 429 until midnight, and the only trace is a missing
+		// log line. A snapshot written while a rotation was mid-flight
+		// (the process was killed between trigger and finish) reproduces this
+		// exactly, and a deploy makes it routine. Clearing here costs
+		// nothing: the next 429 on the exit re-raises the trigger within one
+		// request, now against a live process that can act on it.
+		st.triggered = false
 	}
 }
 
