@@ -21,3 +21,6 @@ test/
 # Local credentials, deployment backups, and verification artifacts
 .local/
 *.availability.json
+
+# Vendored subproject — own git repo, maintained separately (esp32 bucket)
+/esp32-bucket/
