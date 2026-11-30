@@ -33,26 +33,28 @@ func base64Encode(raw string) string {
 
 // writeFileAtomic writes data to path via a temporary file in the same
 // directory and a rename, so a crash mid-write cannot leave a half-written
-// snapshot that the next start would refuse to parse.
-func writeFileAtomic(path string, data []byte) {
+// snapshot that the next start would refuse to parse. It reports why a write
+// failed so callers that persist operator-visible state (the IP ledger) can say
+// so, instead of failing silently the way a rotation snapshot does.
+func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
+		return err
 	}
 	temp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
 	if err != nil {
-		return
+		return err
 	}
 	name := temp.Name()
 	defer os.Remove(name)
 	if _, err := temp.Write(data); err != nil {
 		temp.Close()
-		return
+		return err
 	}
 	if err := temp.Close(); err != nil {
-		return
+		return err
 	}
-	_ = os.Rename(name, path)
+	return os.Rename(name, path)
 }
 
 // readFileIfExists reads path, reporting a missing file as an empty result

@@ -4,10 +4,12 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,7 +53,27 @@ func main() {
 	hub := telemetry.LogHub(cfg.Logging.RingSize)
 	redactor := config.SecretRedactor()
 	redactor.Replace(cfg)
-	logger := telemetry.StructuredLogger(level, hub, redactor)
+	// The retained log tees the same records into an age-bounded file. A
+	// failure to open it degrades to stdout-only rather than refusing to
+	// start: the container's json-file driver still captures everything.
+	var logOutput io.Writer = os.Stdout
+	var retainedLog *telemetry.RetainedLog
+	if path := strings.TrimSpace(cfg.Logging.File); path != "" {
+		retained, err := telemetry.OpenRetainedLog(path, cfg.Logging.LogRetain())
+		if err != nil {
+			slog.Error("retained log file could not be opened; continuing with stdout only", "component", "logging", "event", "retained_log_open_failed", "path", path, "error", err)
+		} else {
+			retainedLog = retained
+			retainedLog.Start(ctx)
+			logOutput = io.MultiWriter(os.Stdout, retainedLog)
+		}
+	}
+	defer func() {
+		if retainedLog != nil {
+			retainedLog.Stop()
+		}
+	}()
+	logger := telemetry.StructuredLoggerTo(logOutput, level, hub, redactor)
 	monitor := telemetry.Monitor()
 	manager, err := gateway.RuntimeManager(ctx, *configPath, cfg, logger, monitor, hub, redactor, level)
 	if err != nil {

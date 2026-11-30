@@ -213,28 +213,33 @@ func (r *rotator) noteOutcome(name string, tokens int64) (trigger bool, budget i
 // burst throttle that clears on its own, and rebooting for it only makes the
 // outage longer. That classification is the whole reason this function exists
 // instead of rotating on any 429.
-func (r *rotator) noteHardQuota(name string, retryAfter time.Duration, hasRetryAfter bool) (trigger bool, reason string) {
+func (r *rotator) noteHardQuota(name string, retryAfter time.Duration, hasRetryAfter bool) (trigger bool, reason string, spent int64, requests int64) {
 	if r == nil {
-		return false, ""
+		return false, "", 0, 0
 	}
 	if r.targets[name] == nil {
-		return false, ""
+		return false, "", 0, 0
 	}
 	hard := !hasRetryAfter || retryAfter > time.Hour
 	if !hard {
-		return false, ""
+		return false, "", 0, 0
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	st := r.roll(name, r.now())
 	if st.triggered || st.rotating {
-		return false, ""
+		return false, "", 0, 0
 	}
 	st.triggered = true
+	// The spend at the verdict is the allowance that IP actually burned: a
+	// wall event that reports it makes the next one's estimate a comparison
+	// instead of a guess.
+	spent = st.tokens
+	requests = st.requests
 	if hasRetryAfter {
-		return true, fmt.Sprintf("hard 429 (Retry-After %s)", retryAfter.Round(time.Second))
+		return true, fmt.Sprintf("hard 429 (Retry-After %s)", retryAfter.Round(time.Second)), spent, requests
 	}
-	return true, "hard 429 (no Retry-After)"
+	return true, "hard 429 (no Retry-After)", spent, requests
 }
 
 // clearTrigger releases the trigger flag left behind when startRotation's
@@ -526,7 +531,10 @@ func (r *rotator) save() {
 	if err != nil {
 		return
 	}
-	writeFileAtomic(r.snapshotPath, encoded)
+	// Rotation state failing to persist costs one exit a re-derived day —
+	// never the request path — so the error is intentionally dropped and
+	// the running rotation continues.
+	_ = writeFileAtomic(r.snapshotPath, encoded)
 }
 
 // load restores a snapshot. A stale window is ignored wholesale, because its
@@ -620,6 +628,23 @@ func (r *rotator) reserve(name string, minInterval time.Duration) bool {
 	return true
 }
 
+// IPForExit returns the egress IP the exit last reported, or "" when the
+// rotator does not track it: no rotation has happened yet, or rotation is off
+// for that exit (a direct lane). It is the attribution source for the request
+// log and the per-IP ledger, which must not parse the walk's legs to learn
+// where a request left from.
+func (r *rotator) IPForExit(name string) string {
+	if r == nil || name == "" {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if st := r.state[name]; st != nil {
+		return st.lastIP
+	}
+	return ""
+}
+
 // noteEgressSpend folds a completed anonymous request into its exit's token
 // budget and rotates when the budget is crossed.
 //
@@ -651,6 +676,27 @@ func (g *Gateway) noteEgressSpend(ctx context.Context, node *anonymousNode, resp
 	g.startRotation(name, "token budget")
 }
 
+// noteEgressAttribution stamps on the request meta which exit served it and the
+// egress IP that exit currently leaves from. The daily allowance is charged to
+// the source address, so this pair — recorded once, at the attempt that actually
+// answered — is what the request log's egress fields and the per-IP ledger
+// read, instead of re-deriving an attribution from the walk's legs.
+func (g *Gateway) noteEgressAttribution(ctx context.Context, node *anonymousNode) {
+	if g == nil || node == nil || node.proxy == nil {
+		return
+	}
+	name := g.rotator.nameForTransport(node.proxy)
+	if name == "" {
+		return
+	}
+	meta := telemetryMetaFromContext(ctx)
+	if meta == nil {
+		return
+	}
+	meta.EgressExit = name
+	meta.EgressIP = g.rotator.IPForExit(name)
+}
+
 // noteEgressQuota rotates an exit when a 429 carries the per-IP daily verdict.
 //
 // The classification is the point: a 429 with a short Retry-After is a burst
@@ -670,13 +716,13 @@ func (g *Gateway) noteEgressQuota(node *anonymousNode, resp *http.Response, err 
 	}
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	hasRetryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")) != ""
-	trigger, reason := g.rotator.noteHardQuota(name, retryAfter, hasRetryAfter)
+	trigger, reason, spent, requests := g.rotator.noteHardQuota(name, retryAfter, hasRetryAfter)
 	if !trigger {
 		return
 	}
 	g.logger.Warn("egress hit the per-IP daily verdict; rotating this exit",
 		"component", "rotation", "event", "exit_rotation_quota",
-		"exit", name, "reason", reason)
+		"exit", name, "reason", reason, "tokens_used", spent, "requests", requests)
 	g.startRotation(name, reason)
 }
 

@@ -1215,6 +1215,7 @@ func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNod
 		g.anonymous.MarkSuccess(node)
 		g.anonymous.NoteSuccess()
 		g.noteEgressSpend(ctx, node, resp)
+		g.noteEgressAttribution(ctx, node)
 	} else {
 		g.noteEgressQuota(node, resp, err)
 		g.anonymous.MarkFailure(node, resp, err)

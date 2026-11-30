@@ -3,8 +3,9 @@
 > 目的：能回答"这个出口为什么在 14:32 被降权、前后是什么状态、哪个出口在失败"，
 > 同时**绝不记录**消息内容、prompt、tools、`Authorization` 或任何 key。
 >
-> 现状：本仓库的观测是**进程内**的（内存环形缓冲 + stdout JSON 日志），不写磁盘
-> 事件文件。需要长期留存的部署必须把 stdout 收走。
+> 现状：本仓库的观测是**进程内**的（内存环形缓冲 + stdout JSON 日志），默认不写
+> 磁盘事件文件。需要长期留存的部署可以把 stdout 收走，或开启可选的保留日志
+> （`logging.file`，见 §7）与 per-IP 账本（§3.5）。
 
 ## 1. 三层观测
 
@@ -71,7 +72,7 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 | `exit_rotation_started` | INFO | 开始换 IP，带 `exit`、`trigger`、`ip_from` |
 | `exit_rotation_succeeded` | INFO | IP 已变，带 `ip_from` / `ip_to` / `elapsed_s` |
 | `exit_rotation_budget` | INFO | 该出口当日 token 预算被跨过 |
-| `exit_rotation_quota` | WARN | 硬 429 触发换 IP，带 `reason` |
+| `exit_rotation_quota` | WARN | 硬 429 触发换 IP，带 `reason`，以及撞墙瞬间该 IP 的 `tokens_used` / `requests`（限额实测数据） |
 | `exit_rotation_unchanged` | WARN | 重启后 IP 没变 —— **这是失败**，出口保持封锁 |
 | `exit_rotation_failed` | WARN | agent 明确拒绝 |
 | `exit_rotation_timeout` | WARN | 超时未恢复 |
@@ -164,6 +165,23 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 **归因时不要只看 status**：429 有四个互斥成因（见 `PROTOCOL_FACTS.md` §1）。
 账本只能告诉你"这个出口这一刻 429"，判断是不是真配额必须配合同窗对照。
 
+### 3.5 per-IP 账本（`egress_ip` → 请求数 / token / 分模型）
+
+免费层限额按**出口 IP** 计量，一个 IP 的日限额被所有免费模型共享。回答"这个 IP
+今天烧了多少、烧在哪个模型上"不能靠事后从 `legs` 里反推——容器一重启，轮转边界
+和当日账单一起消失。所以有一条常驻账本：
+
+- `request_routed` 日志行新增 `egress_exit` / `egress_ip`：由**真正答复用**
+  那一条腿在成功时盖章（`observeAnonymousResult` → `noteEgressAttribution`），
+  失败的 walk 两字段为空。按 `egress_ip` 聚合即得单 IP 账单，无需解析 `legs`。
+- `GET /healthz` 新增 `ip_ledger[]`：每个存活 IP 一行（`exit`、`first_seen`、
+  `last_seen`、`requests`、`in`/`out`/`cached`/`reasoning`、分模型同款拆分）。
+- 持久化：`<config>.ip-ledger.json`（与 egress-rotation.json 同目录），每 60s
+  flush、关服时补写、启动时恢复；`last_seen` 超过 `logging.retain_hours`
+  （默认 48h）的行被剪除。**只存计数器**，无 session、无内容、无凭据。
+- 匿名车流的 token 是估算口径（上游流式不报 usage，见 §4.1）；账本照实记，
+  不做真假混淆。
+
 ## 4. 聚合指标口径
 
 ### 4.1 Token 计数
@@ -192,7 +210,8 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 
 配了 `egress_agents` 时响应多一个 `rotation` 数组：每个出口的当日 token 用量、
 是否已触发、是否正在换 IP、上次结果与 IP。它是排"这个出口今天为什么不动了"的
-第一手数据。
+第一手数据。同响应还有 `ip_ledger[]`（见 §3.5）：按 IP 的请求/token 账单，
+含分模型拆分，48h 滚动。
 
 ## 5. 排障时的查询路径
 
@@ -207,11 +226,34 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 | 换 IP 后还是 429 | `exit_rotation_unchanged` = ISP 发了同一个地址；或撞的是六道门里换 IP 治不好的那几道 |
 | 本地 400 vs 上游 400 | 耗时（ms vs 秒）+ 是否有 `prompt_gate_refused` |
 | 修改无效 | 保存/重载实际配置；监听变化需重启 |
-| 重启后用量清零 | 计数器仅在内存，日志需另外保存 |
+| 重启后用量清零 | 计数器仅在内存；持久化的是 rotation 与 ip_ledger 两个账本文件（默认开） |
+| 这个 IP 烧了多少 | `/healthz` → `ip_ledger[]`；或按保留日志的 `egress_ip` 聚合（§7） |
+| 每个 IP 的限额实测 | `exit_rotation_quota` 行的 `tokens_used` / `requests` = 撞墙瞬间账单 |
 
 ## 6. 明确不做
 
-- **不写磁盘事件文件**：保持单进程无状态依赖。需要长期留存就收集 stdout。
-- **不做逐请求持久化账本**：成本高于收益，且容易变成记录用户内容的地方。
+- **默认不写磁盘事件文件**：保持单进程无状态依赖。需要长期留存就收集 stdout，
+  或显式配置 `logging.file` 开启保留日志（§7）——那是同一份 JSON 流的拷贝，
+  不是第二种格式。
+- **不做逐请求持久化账本**：持久化的只有 rotation 计数器与 per-IP 聚合账本
+  （§3.5），且只含计数与路由元数据，绝不含消息内容、session 或凭据。
 - **不在日志里打请求体**（除 `dump_request_bodies` + `debug` 双开，且截断脱敏）。
 - **不根据估算 Token 判配额**：估算与账单是两个口径。
+
+## 7. 保留日志（opt-in，`logging.file`）
+
+容器 stdout 的 json-file 驱动按**大小**轮转（20m × 3），不留驻历史也留不住小流量
+的长历史。`logging.file` 把同一份 JSON 流再写进按 UTC 天切分的文件，并按**年龄**
+删除：
+
+- `logging.file`：基路径，如 `/data/logs/gateway.log`；实际写入
+  `<dir>/<name>-YYYY-MM-DD.<ext>`。留空 = 不启用（默认）。
+- `logging.retain_hours`：保留小时数，0 = 48h。过期文件每天文件名里的日期判定，
+  边界语义：48h 窗口下昨天的文件在、前天的走。
+- 每 5 分钟检查一次翻天与删除；启动即写、关服即关。打不开目录只退化为
+  stdout（不影响启动）。
+- 代价：每条日志多一次 write；实测体量见部署记录（ECS：重载日 ≈ 6MB/天，
+  48h ≈ 12MB，磁盘占用可忽略）。
+
+聚合口径：直接读 `/healthz` 的 `ip_ledger[]`（已含分模型拆分），或按保留日志行
+的 `egress_ip` 字段聚合——两条路同源，都不需要重新解析 `legs`。

@@ -99,6 +99,13 @@ type Gateway struct {
 	// router. Nil when no exit has an agent configured, which callers treat as
 	// "rotation is off" rather than as an error.
 	rotator *rotator
+	// ledger accounts usage per egress IP, split per model, over a retention
+	// window. Always set by NewWithState: an empty ledgerPath means memory
+	// only (no snapshot), not no ledger. The nil-receiver guards keep every
+	// ledger method safe to call before/without construction, so callers do
+	// not have to thread the "was one built" question through the request
+	// path.
+	ledger *ipLedger
 	// rotateTimeout and rotateMinInterval bound one rotation and the floor
 	// between two of them for the same exit.
 	rotateTimeout     time.Duration
@@ -117,13 +124,14 @@ type Gateway struct {
 // rotation manager is not persisted; RuntimeController replaces it with the
 // shared one.
 func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, warpPool *warp.Pool) (*Gateway, error) {
-	return NewWithState(cfg, logger, monitor, warpPool, "")
+	return NewWithState(cfg, logger, monitor, warpPool, "", "")
 }
 
-// NewWithState is New plus the path the rotation counters persist to. An empty
-// statePath keeps them in memory, which is right for tests and for a caller
-// that has no config file to sit next to.
-func NewWithState(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, warpPool *warp.Pool, statePath string) (*Gateway, error) {
+// NewWithState is New plus the paths the rotation counters and the per-IP
+// usage ledger persist to. An empty statePath keeps them in memory, which is
+// right for tests and for a caller that has no config file to sit next to; an
+// empty ledgerPath is the same for the ledger alone.
+func NewWithState(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, warpPool *warp.Pool, statePath, ledgerPath string) (*Gateway, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -175,6 +183,7 @@ func NewWithState(cfg config.Config, logger *slog.Logger, monitor *telemetry.Met
 		freeTierBlock:  time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
 	}
 	gateway.rotateTimeout, gateway.rotateMinInterval = rotateWindow(cfg)
+	gateway.ledger = newIPLedger(ledgerPath, cfg.Logging.LogRetain(), logger)
 	gateway.rotator = newRotator(
 		rotationTargetsFromTransports(transports, egressAgentSpecs(cfg.EgressAgents)),
 		statePath,
@@ -259,7 +268,9 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/messages", g.authenticate(g.handleInference(wire.Anthropic)))
 	mux.HandleFunc("POST /v1/systemone", g.authenticate(g.handleSystemOne))
 	mux.HandleFunc("GET /healthz", g.handleHealth)
-	return telemetry.Recover(g.logger, mux)
+	// The ledger middleware reads the request meta after the response is
+	// written, so the usage it books is the final one.
+	return telemetry.Recover(g.logger, g.recordIPUsage(mux))
 }
 
 // authenticate admits a request whose x-api-key header or Bearer token

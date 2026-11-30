@@ -199,10 +199,12 @@ func (m *RuntimeController) build(cfg config.Config) (*gatewayRuntime, error) {
 		}
 	}
 	rotatePath := ""
+	ledgerPath := ""
 	if m.configPath != "" {
 		rotatePath = m.configPath + ".egress-rotation.json"
+		ledgerPath = m.configPath + ".ip-ledger.json"
 	}
-	gateway, err := NewWithState(cfg, m.logger, m.monitor, warpPool, rotatePath)
+	gateway, err := NewWithState(cfg, m.logger, m.monitor, warpPool, rotatePath, ledgerPath)
 	if err != nil {
 		discardWARP()
 		return nil, err
@@ -308,6 +310,7 @@ func (m *RuntimeController) start(runtime *gatewayRuntime) {
 	runtime.cancel = cancel
 	runtime.gateway.StartProxyHealthChecks(runtimeCtx)
 	runtime.gateway.StartModelRefresh(runtimeCtx)
+	runtime.gateway.StartIPLedger(runtimeCtx)
 }
 
 // Handler returns the API handler, wrapped in the telemetry middleware. Each
@@ -490,6 +493,9 @@ func (m *RuntimeController) Shutdown() {
 	}
 	if current := m.current.Load(); current != nil {
 		current.cancel()
+		// Flush the per-IP ledger before the loops stop: the last minute of
+		// usage is exactly what a post-mortem reads first.
+		current.gateway.SaveIPLedger()
 	}
 	if m.warpPool != nil {
 		m.warpPool.Close()

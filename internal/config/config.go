@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -288,6 +289,27 @@ type LoggingConfig struct {
 	// so retry and translation problems can be diagnosed without patching the
 	// binary. Off by default: the bodies contain conversation content.
 	DumpRequestBodies bool `json:"dump_request_bodies"`
+	// File tees the same JSON records into a retained log file: every record
+	// goes to <dir>/<name>-YYYY-MM-DD.<ext> next to the configured path, and
+	// files older than RetainHours are deleted. Empty keeps stdout only, and
+	// the value takes effect only after a restart because the writer is wired
+	// once at startup. The container's json-file driver rotates by size, not
+	// age; this is the age-bounded history that survives a rebuild.
+	File        string `json:"file"`
+	RetainHours int    `json:"retain_hours"`
+}
+
+// LogRetain is how long retained log files live, as a duration. Never zero:
+// a missing or non-positive retain_hours normalizes to the 48-hour
+// default, because a zero window would make the prune sweep delete every
+// retained file on open. Two consumers intentionally share the knob: the
+// RetainedLog prune sweep (log files) and the IP-ledger window prune
+// (snapshots), so one "how far back do we remember" answer applies to both.
+func (c LoggingConfig) LogRetain() time.Duration {
+	if c.RetainHours <= 0 {
+		return 48 * time.Hour
+	}
+	return time.Duration(c.RetainHours) * time.Hour
 }
 
 // WebUIConfig configures the management WebUI. Password is a plaintext
@@ -412,7 +434,7 @@ func Load(path string) (Config, error) {
 		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300},
 		Models:      ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
 		Performance: PerformanceConfig{MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeoutSeconds: 120, ConnectTimeoutSeconds: 5, FailureCooldownSeconds: 15},
-		Logging:     LoggingConfig{Level: "info", RingSize: 2000},
+		Logging:     LoggingConfig{Level: "info", RingSize: 2000, RetainHours: 48},
 		WebUI:       WebUIConfig{Listen: "0.0.0.0:8081", SessionTTLMinutes: 720},
 		Prefer:      TierGo,
 	}
@@ -556,6 +578,21 @@ func Normalize(path string, cfg Config) (Config, error) {
 	}
 	if cfg.Logging.RingSize < 100 || cfg.Logging.RingSize > 50000 {
 		return Config{}, errors.New("logging.ring_size must be between 100 and 50000")
+	}
+	if cfg.Logging.File != "" && !filepath.IsAbs(cfg.Logging.File) {
+		return Config{}, errors.New("logging.file must be an absolute path when set")
+	}
+	if cfg.Logging.File != "" {
+		// A base that is nothing but an extension (".log") yields an empty
+		// day-file stem, so the retained names collide and the prune sweep's
+		// prefix degrades to "-".
+		stem := strings.TrimSuffix(filepath.Base(cfg.Logging.File), filepath.Ext(cfg.Logging.File))
+		if stem == "" || stem == "." || stem == ".." {
+			return Config{}, errors.New("logging.file must have a name before its extension")
+		}
+	}
+	if cfg.Logging.RetainHours < 0 || cfg.Logging.RetainHours > 8760 {
+		return Config{}, errors.New("logging.retain_hours must be between 0 (48 hours) and 8760")
 	}
 	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 10 {
 		return Config{}, errors.New("webui.password must contain at least 10 characters")

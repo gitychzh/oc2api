@@ -54,8 +54,15 @@ type RequestMeta struct {
 	// the only per-request spend figure available on the anonymous lane, and
 	// the egress rotation budget is metered from it.
 	EstimatedPromptTokens int
-	AttemptOutcome        string
-	Outcome               string
+	// EgressExit and EgressIP name the exit that actually served the request
+	// and the egress IP that exit left from. The anonymous lane charges the
+	// daily allowance to the source address, so this pair — not the walk's
+	// legs — is what per-IP usage accounting and the IP ledger read. Empty
+	// for lanes that do not rotate (direct, key tiers without an agent).
+	EgressExit     string
+	EgressIP       string
+	AttemptOutcome string
+	Outcome        string
 }
 
 // PlaygroundServerKey buckets admin Playground traffic, which authenticates
@@ -91,11 +98,10 @@ type statusWriter struct {
 }
 
 func (w *statusWriter) WriteHeader(status int) {
-	if w.status != 0 {
-		return
+	if w.status == 0 {
+		w.status = status
+		w.ResponseWriter.WriteHeader(status)
 	}
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *statusWriter) Write(data []byte) (int, error) {
@@ -152,7 +158,8 @@ func Middleware(monitor *Metrics, logger *slog.Logger, next http.Handler) http.H
 					"path", r.URL.Path, "status", status, "duration_ms", duration.Milliseconds(), "request_id", meta.Request,
 					"model", meta.Model, "model_alias", meta.ModelAlias, "session", meta.Session, "server_key_id", meta.ServerKeyID, "tier", meta.Tier, "key_id", meta.KeyID,
 					"channel", meta.Channel, "anonymous", meta.Anonymous, "attempts", meta.Attempts, "legs", strings.Join(meta.Legs, " "), "stream", meta.Stream, "outcome", outcome,
-					"stop", meta.Stop, "in", meta.Usage.Input, "out", meta.Usage.Output, "reasoning_tokens", meta.Usage.Reasoning, "cached", meta.Usage.Cached, "tail", meta.Tail)
+					"stop", meta.Stop, "in", meta.Usage.Input, "out", meta.Usage.Output, "reasoning_tokens", meta.Usage.Reasoning, "cached", meta.Usage.Cached, "tail", meta.Tail,
+					"egress_exit", meta.EgressExit, "egress_ip", meta.EgressIP)
 			}
 			logger.Debug("request completed", "component", "http", "event", "request_complete", "method", r.Method,
 				"path", r.URL.Path, "status", status, "duration_ms", duration.Milliseconds(), "bytes", writer.bytes,
