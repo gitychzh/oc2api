@@ -21,7 +21,16 @@ type healthResponse struct {
 	Keys    healthKeys    `json:"keys"`
 	Proxies healthProxies `json:"proxies"`
 	Warp    *healthWarp   `json:"warp,omitempty"`
-	Issues  []string      `json:"issues,omitempty"`
+	// Rotation reports the exits that can renew their egress IP. Omitted when
+	// no exit has an agent, so a deployment without rotation sees the same
+	// document as before.
+	Rotation []map[string]any `json:"rotation,omitempty"`
+	// IPLedger reports per-egress-IP usage (requests, in/out/cached tokens,
+	// per-model split) over the retention window, newest first. Omitted when
+	// no IP has been seen: the ledger is always constructed, so an empty
+	// window set — not "ledger off" — is what hides the field.
+	IPLedger []map[string]any `json:"ip_ledger,omitempty"`
+	Issues   []string         `json:"issues,omitempty"`
 }
 
 type healthModels struct {
@@ -168,8 +177,10 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			Healthy:   proxyHealthy,
 			Unhealthy: proxyTotal - proxyHealthy,
 		},
-		Warp:   warpStatus,
-		Issues: issues,
+		Warp:     warpStatus,
+		Rotation: g.rotator.snapshot(),
+		IPLedger: g.ledger.Snapshot(),
+		Issues:   issues,
 	})
 }
 

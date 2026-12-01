@@ -179,7 +179,7 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 
 ### 模型与通道选择
 
-模型发现结合上游目录与 `https://models.opencode.ai/api.json` 的 OpenCode 能力和价格目录，按 Tier 保存原生协议，并通过 `/v1/models` 提供已知的上下文/Token 上限、价格、`native_protocol`、`supported_endpoints` 与 reasoning 信息。价格及弃用元数据每 24 小时刷新，失败保留已有数据；价格元数据不是账单估算或账户余额。
+模型发现结合上游实时 `/v1/models`（每个模型的 `api` 协议表、限额与能力）与 `https://models.opencode.ai/api.json` 的 OpenCode 能力和价格目录。实时列表对其中出现的模型优先，因此 `api.json` 尚未收录的模型（例如 SystemOne 决策模型）仍会暴露。网关按 Tier 保存原生协议，并通过 `/v1/models` 提供已知的上下文/Token 上限、价格、`native_protocol`、`supported_endpoints` 与 reasoning 信息。价格及弃用元数据每 24 小时刷新，失败保留已有数据；价格元数据不是账单估算或账户余额。
 
 使用手动 Key 时，明确开启匿名后，符合条件的免费模型可先尝试匿名通道，再按 `prefer` 尝试可用 Key 池；匿名关闭时使用已配置 Key。模型 ID 不区分大小写包含 `free`，或元数据表明未弃用且输入/输出价格均为零，即可判为免费，但不保证上游接受。付费模型需要适当的认证通道。`models.free_only` 同时限制轮转组成员。
 

@@ -39,6 +39,12 @@ type BunOptions struct {
 	IdleConnTimeout       time.Duration
 	MaxIdleConnsPerHost   int
 	DisableKeepAlives     bool
+	// MaxConnsPerHost caps the requests in flight on one host. A pooled
+	// connection is free to hand out, so unlike http.Transport — which
+	// counts dialing, active and idle connections — the cap here bounds
+	// concurrent requests: the one holding the connection while its
+	// response streams. Zero leaves concurrency unbounded.
+	MaxConnsPerHost int
 }
 
 // BunTransport is an http.RoundTripper that puts requests on the wire the way
@@ -54,7 +60,9 @@ type BunOptions struct {
 // IdleConnTimeout. A pooled connection the server closes is dropped while it
 // is idle, and a reused connection the server drops before answering is
 // retried once on a fresh one when the request is safe to replay. Unlike
-// http.Transport it does not cap the connections per host.
+// http.Transport it caps requests in flight per host (MaxConnsPerHost, zero
+// for unbounded) rather than connections: a pooled connection is free to
+// hand out, so a connection count would throttle reuse instead of demand.
 type BunTransport struct {
 	proxy                 *url.URL
 	dialContext           func(context.Context, string, string) (net.Conn, error)
@@ -63,9 +71,11 @@ type BunTransport struct {
 	idleTimeout           time.Duration
 	maxIdlePerHost        int
 	keepAlive             bool
+	maxPerHost            int
 
-	mu   sync.Mutex
-	idle map[string][]*bunConn
+	mu    sync.Mutex
+	idle  map[string][]*bunConn
+	slots map[string]chan struct{}
 }
 
 // NewBunTransport builds a BunTransport from options. A MaxIdleConnsPerHost
@@ -90,8 +100,35 @@ func NewBunTransport(options BunOptions) (*BunTransport, error) {
 		idleTimeout:           options.IdleConnTimeout,
 		maxIdlePerHost:        maxIdle,
 		keepAlive:             !options.DisableKeepAlives,
+		maxPerHost:            options.MaxConnsPerHost,
 		idle:                  map[string][]*bunConn{},
+		slots:                 map[string]chan struct{}{},
 	}, nil
+}
+
+// acquire claims one in-flight slot for key, blocking until the host has
+// capacity or ctx ends. The caller must release exactly once, wherever the
+// request stops occupying its connection: on a dial or exchange error, or
+// when the response body finishes (see bunBody). maxPerHost of zero or less
+// never blocks.
+func (t *BunTransport) acquire(ctx context.Context, key string) (func(), error) {
+	if t.maxPerHost <= 0 {
+		return func() {}, nil
+	}
+	t.mu.Lock()
+	slots := t.slots[key]
+	if slots == nil {
+		slots = make(chan struct{}, t.maxPerHost)
+		t.slots[key] = slots
+	}
+	t.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-slots }) }, nil
+	case <-ctx.Done():
+		return nil, bunContextError(ctx, ctx.Err())
+	}
 }
 
 // bunConn is one upstream connection. While it is pooled, a watcher goroutine
@@ -138,14 +175,22 @@ func (t *BunTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	addr := net.JoinHostPort(u.Hostname(), port)
 	key := u.Scheme + "://" + addr
 	for retried := false; ; retried = true {
+		release, err := t.acquire(ctx, key)
+		if err != nil {
+			return nil, err
+		}
 		c, info, err := t.getConn(ctx, u.Scheme, key, addr, u.Hostname())
 		if err != nil {
+			release()
 			return nil, bunContextError(ctx, err)
 		}
 		if trace != nil && trace.GotConn != nil {
 			trace.GotConn(info)
 		}
-		resp, dropped, err := t.exchange(ctx, c, req, head, body, decompress, trace)
+		// exchange releases the slot on every failure path; on success it
+		// hands it to the response body, which frees it when the stream
+		// ends — the whole window this request occupies its connection.
+		resp, dropped, err := t.exchange(ctx, c, req, head, body, decompress, trace, release)
 		if err == nil {
 			return resp, nil
 		}
@@ -206,13 +251,15 @@ func (t *BunTransport) getConn(ctx context.Context, scheme, key, addr, serverNam
 }
 
 // exchange writes one request on c and reads the response headers. On success
-// the response body owns c; on failure c is closed, and dropped reports
-// whether the server dropped the connection before the first response byte,
-// which a reused connection may retry.
-func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Request, head, body []byte, decompress bool, trace *httptrace.ClientTrace) (*http.Response, bool, error) {
+// the response body owns c and the release slot; on failure c is closed and
+// the slot freed, and dropped reports whether the server dropped the
+// connection before the first response byte, which a reused connection may
+// retry.
+func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Request, head, body []byte, decompress bool, trace *httptrace.ClientTrace, release func()) (*http.Response, bool, error) {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	fail := func(err error, dropped bool) (*http.Response, bool, error) {
 		stop()
+		release()
 		c.Close()
 		var timeout net.Error
 		if t.responseHeaderTimeout > 0 && ctx.Err() == nil && errors.As(err, &timeout) && timeout.Timeout() {
@@ -251,7 +298,7 @@ func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Reque
 		return fail(err, false)
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	raw := &bunBody{t: t, c: c, ctx: ctx, stop: stop, src: resp.Body, reusable: t.keepAlive && !req.Close && !resp.Close}
+	raw := &bunBody{t: t, c: c, ctx: ctx, stop: stop, src: resp.Body, reusable: t.keepAlive && !req.Close && !resp.Close, release: release}
 	if resp.Body == http.NoBody {
 		raw.finish(true)
 		return resp, false, nil
@@ -381,6 +428,7 @@ type bunBody struct {
 	stop     func() bool
 	src      io.Reader
 	reusable bool
+	release  func()
 	once     sync.Once
 }
 
@@ -405,6 +453,9 @@ func (b *bunBody) Close() error {
 // otherwise.
 func (b *bunBody) finish(ended bool) {
 	b.once.Do(func() {
+		if b.release != nil {
+			defer b.release()
+		}
 		if b.stop() && ended && b.reusable {
 			b.t.putIdle(b.c)
 			return

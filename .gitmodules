@@ -1,0 +1,4 @@
+[submodule "esp32-bucket"]
+	path = esp32-bucket
+	url = https://github.com/gitychzh/esp32-bucket.git
+	branch = master

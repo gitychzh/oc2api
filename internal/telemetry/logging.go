@@ -166,6 +166,14 @@ func StructuredLogger(level *slog.LevelVar, hub *LogBroker, redactor *config.Red
 	return structuredLogger(os.Stdout, level, hub, redactor)
 }
 
+// StructuredLoggerTo is StructuredLogger with an explicit JSON output, for a
+// deployment that tees the same records into a retained log file. The
+// redaction and hub mirroring are unchanged: a second output must not become a
+// second, unmasked copy of the stream.
+func StructuredLoggerTo(output io.Writer, level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor) *slog.Logger {
+	return structuredLogger(output, level, hub, redactor)
+}
+
 // structuredLogger is StructuredLogger with an explicit JSON output.
 func structuredLogger(output io.Writer, level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor) *slog.Logger {
 	base := slog.NewJSONHandler(output, &slog.HandlerOptions{Level: level})
