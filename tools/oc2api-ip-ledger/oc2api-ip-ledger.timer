@@ -1,0 +1,18 @@
+[Unit]
+Description=oc2api per-egress-IP daily allowance ledger (every 10 min + on boot)
+
+[Timer]
+# 必须写 UTC 后缀：systemd 的 OnCalendar 默认按本地时区解释，而本机是
+# Asia/Shanghai。"00:07:00" 会被算成 CST 00:07 = UTC 16:07，那时当天日文件
+# 才写了三分之一。UTC 日界在 00:00 UTC，前一日文件此刻才封口。
+OnCalendar=*-*-* 00:07:00 UTC
+# 当天文件还在增长，每 10 分钟补算一次当天，让账本实时可看。
+OnCalendar=*-*-* *:0/10:00 UTC
+# 网关重启或机器重启后立刻补一次，别等服务下一跳。
+OnBootSec=2min
+# 定时器错过的触发（机器休眠、任务被阻塞）合并成一次补跑。
+Persistent=true
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

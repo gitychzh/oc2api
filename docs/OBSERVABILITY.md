@@ -185,6 +185,48 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 - 匿名车流的 token 是估算口径（上游流式不报 usage，见 §4.1）；账本照实记，
   不做真假混淆。
 
+**局限**：这条账本在 UTC 日翻页时**清零**（见 `internal/gateway/ledger.go` 的
+`Record`），它回答的是"今天这个 IP 烧了多少"，不是历史。要跨日留存，见 §3.6。
+
+### 3.6 每日固化账本（`tools/oc2api-ip-ledger`）
+
+§3.5 的进程内账本只保留当前 UTC 日，而保留日志本身只有
+`logging.retain_hours`（默认 48h）。也就是说，一个 IP 前天的消耗在两天后**两边
+都没有了**。要回答"这个 IP 从部署以来一共吃了多少"，必须把每个 UTC 日固化成
+一条独立记录：
+
+```
+/opt/oc2api/data/ledger/2026-12-01.json
+```
+
+- **窗口**：`gateway-YYYY-MM-DD.log` 这个日文件本身就是 UTC 日，UTC 日界在
+  Asia/Shanghai 正好是 **08:00**。所以一条 `day=D` 的记录就是你要的
+  "D 日 08:00 → D+1 日 07:59"。
+- **时钟**：`oc2api-ip-ledger.timer` 每天 **00:07 UTC**（= 08:07 CST）跑一次，
+  此时 `D` 的日文件刚封口；另有每 10 分钟一次对当天文件的补算，让账本实时可看。
+  定时器**必须**写 ` UTC` 后缀——`OnCalendar` 默认按本地时区解释，本机
+  `Asia/Shanghai` 下会把 `00:07` 算成 16:07 UTC。
+- **口径**（与 §3.5 一致）：`requests` 只计 `status=200` 且带 `egress_ip` 的
+  `request_routed`；`in` 是提示总输入（含缓存读写，= `prompt_tokens`），
+  `cached` 是其中的缓存读部分，`out` 含 `reasoning`。日志**没有** cache-write
+  字段，账本也不编一个。
+- **无归属流量**：直连腿 `@***` 赢下的成功请求没有 `egress_ip`，单列在
+  `unattributed` 里。它确实烧了某个出口的额度，但网关不知道是哪个，不摊派。
+- **为什么按调用数看**：免费层额度按**调用条数**计，实测中位约 40 条烧穿；
+  同一批 IP 的 token 总量相差 20 倍以上（见 `docs/PROTOCOL_FACTS.md` §8.1.1）。
+  所以 `requests` 才是额度判据，token 列只作参考。
+
+查看：
+
+```bash
+/opt/oc2api/tools/oc2api-ip-ledger/ledger_report.sh              # 今天
+/opt/oc2api/tools/oc2api-ip-ledger/ledger_report.sh 2026-12-01   # 指定 UTC 日
+/opt/oc2api/tools/oc2api-ip-ledger/ledger_report.sh --all        # 每日一行
+```
+
+账本是**只读**这些日志行的纯计算，不连接网关、不需要密钥，写出的 JSON 里
+同样没有消息内容、session 或任何凭据。
+
 ## 4. 聚合指标口径
 
 ### 4.1 Token 计数

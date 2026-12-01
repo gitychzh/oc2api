@@ -1,0 +1,23 @@
+[Unit]
+Description=oc2api per-egress-IP daily allowance ledger
+Documentation=https://github.com/gitychzh/oc2api/tree/main/tools/oc2api-ip-ledger
+After=docker.service
+# 网关没起来也要跑：账本只读日志文件，与容器状态无关，补算历史日正是
+# 首次部署时最需要的。
+
+[Service]
+Type=oneshot
+# 容器把 /opt/oc2api/data 挂成 /data，日志写在宿主机 /opt/oc2api/data/logs。
+ExecStart=/usr/bin/python3 /opt/oc2api/tools/oc2api-ip-ledger/daily_ledger.py \
+    --log-dir /opt/oc2api/data/logs \
+    --out /opt/oc2api/data/ledger
+# 账本是只读日志的纯计算，不需要 root 之外的能力；用 root 只是为了让产物
+# 与 /opt/oc2api/data 下其它文件同属主，省掉权限排查。
+User=root
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/oc2api/data/ledger
+NoNewPrivileges=yes

@@ -22,3 +22,7 @@ test/
 .local/
 *.availability.json
 
+
+# Python caches from tools/ (the sweep and ip-ledger scripts)
+__pycache__/
+*.pyc
