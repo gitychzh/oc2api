@@ -99,6 +99,16 @@ type WarpConfig struct {
 	SourceIPv6 string `json:"source_ipv6,omitempty"`
 }
 
+// DefaultEgressRequestBudget is how many successful calls an exit serves before
+// the rotation controller starts rotating it.
+//
+// 32 is four fifths of the smallest burned-exit call count measured on
+// 2026-11-30 (36). Aiming a little under the wall is deliberate: rotation takes
+// tens of seconds — the router reboots and the new address has to come up — so
+// by the time the exit is retired it must still have room to answer the calls
+// that are in flight.
+const DefaultEgressRequestBudget = 32
+
 // EgressAgentConfig is one egress-agent's control endpoint.
 //
 // The agent is a small daemon on the uplink's own machine. It serves three
@@ -119,10 +129,23 @@ type EgressAgentConfig struct {
 	// as both user and password. Empty means the agent's control endpoints are
 	// unauthenticated.
 	Secret string `json:"secret,omitempty"`
-	// TokenBudget is the estimated prompt-token spend on this exit that
-	// triggers a rotation. The upstream meters tokens, not calls, so this is
-	// the trigger that fires before the allowance is gone. Zero leaves only
-	// the hard-429 trigger enabled.
+	// RequestBudget is how many successful calls this exit may serve before a
+	// rotation is started. It is the trigger that actually fires.
+	//
+	// The free tier's allowance is metered per egress IP in *calls*, not in
+	// tokens: measured across 23 burned exits on 2026-11-30, every one of them
+	// answered 36–54 successful calls (median 40) while their billed token
+	// totals differed by 23.5x. So a budget must be counted in calls, and it
+	// must fire before the wall, not after it. Zero or unset uses 32 — four
+	// fifths of the measured floor.
+	RequestBudget int `json:"request_budget,omitempty"`
+	// TokenBudget is the prompt-token spend that also triggers a rotation, kept
+	// for configurations written before RequestBudget existed.
+	//
+	// It is a weak trigger: the estimate the gateway can compute is roughly a
+	// quarter of what the vendor bills, and the allowance does not track billed
+	// tokens at all, so on its own it fires long after the exit is spent. Zero
+	// disables it, which is the right setting unless you have measured otherwise.
 	TokenBudget int64 `json:"token_budget,omitempty"`
 }
 
@@ -664,6 +687,12 @@ func normalizeEgressAgents(cfg *Config) error {
 		parsed, err := url.Parse(agent.AgentURL)
 		if err != nil || parsed.Host == "" || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") {
 			return fmt.Errorf("egress_agents[%s].agent_url must be an http or https URL", trimmedKey)
+		}
+		if agent.RequestBudget < 0 {
+			return fmt.Errorf("egress_agents[%s].request_budget must not be negative (0 uses the default of %d)", trimmedKey, DefaultEgressRequestBudget)
+		}
+		if agent.RequestBudget == 0 {
+			agent.RequestBudget = DefaultEgressRequestBudget
 		}
 		if agent.TokenBudget < 0 {
 			return fmt.Errorf("egress_agents[%s].token_budget must not be negative (0 disables the budget trigger)", trimmedKey)

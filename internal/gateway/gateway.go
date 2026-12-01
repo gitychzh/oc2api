@@ -191,6 +191,12 @@ func NewWithState(cfg config.Config, logger *slog.Logger, monitor *telemetry.Met
 			logger.Info("egress rotation", append([]any{"component", "rotation", "event", event}, args...)...)
 		},
 	)
+	// The rotator asks the ledger whether an address it just landed on is
+	// already spent; both are built here so the rotator never holds a stale or
+	// missing ledger across a hot reload.
+	if gateway.rotator != nil {
+		gateway.rotator.ledger = gateway.ledger
+	}
 	gateway.restoreOAuthCatalog()
 	return gateway, nil
 }
@@ -218,10 +224,11 @@ func egressAgentSpecs(agents map[string]config.EgressAgentConfig) map[string]egr
 	specs := make(map[string]egressAgentSpec, len(agents))
 	for key, agent := range agents {
 		specs[key] = egressAgentSpec{
-			Name:        agent.Name,
-			AgentURL:    agent.AgentURL,
-			Secret:      agent.Secret,
-			TokenBudget: agent.TokenBudget,
+			Name:          agent.Name,
+			AgentURL:      agent.AgentURL,
+			Secret:        agent.Secret,
+			RequestBudget: agent.RequestBudget,
+			TokenBudget:   agent.TokenBudget,
 		}
 	}
 	return specs

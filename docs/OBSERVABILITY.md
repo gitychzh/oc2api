@@ -71,7 +71,10 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 | `proxy_restored` | INFO | 代理恢复 → 键迁回、匿名冷却清零 |
 | `exit_rotation_started` | INFO | 开始换 IP，带 `exit`、`trigger`、`ip_from` |
 | `exit_rotation_succeeded` | INFO | IP 已变，带 `ip_from` / `ip_to` / `elapsed_s` |
-| `exit_rotation_budget` | INFO | 该出口当日 token 预算被跨过 |
+| `exit_rotation_budget` | INFO | 该出口当日调用数预算被跨过（`requests` / `budget`；`tokens_estimated` 仅供参考，不计量） |
+| `exit_rotation_recycled` | WARN | 换到的新地址**今天已经烧过**（账本调用数已达预算）—— **这是失败**，出口保持封锁 |
+| `exit_rotation_burst` | WARN | 两个出口在 10 秒内都硬 429 = 共享池阵发，**不**换 IP（`docs/PROTOCOL_FACTS.md` §8.3） |
+| `exit_rotation_burst_cancelled` | WARN | 已开始换 IP，等待窗口内发现同伴也硬 429，放弃重启 |
 | `exit_rotation_quota` | WARN | 硬 429 触发换 IP，带 `reason`，以及撞墙瞬间该 IP 的 `tokens_used` / `requests`（限额实测数据） |
 | `exit_rotation_unchanged` | WARN | 重启后 IP 没变 —— **这是失败**，出口保持封锁 |
 | `exit_rotation_failed` | WARN | agent 明确拒绝 |
@@ -208,7 +211,8 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 **就绪不保证 Key 有效、额度充足或推理成功。** 公开响应只含计数与状态，
 不含凭据或代理地址。
 
-配了 `egress_agents` 时响应多一个 `rotation` 数组：每个出口的当日 token 用量、
+配了 `egress_agents` 时响应多一个 `rotation` 数组：每个出口的当日调用数用量
+（`requests` / `request_budget`，以及仅供参考的 `tokens_used` / `token_budget`）、
 是否已触发、是否正在换 IP、上次结果与 IP。它是排"这个出口今天为什么不动了"的
 第一手数据。同响应还有 `ip_ledger[]`（见 §3.5）：按 IP 的请求/token 账单，
 含分模型拆分，48h 滚动。
@@ -223,12 +227,12 @@ API key、完整请求体。`SecretRedactor` 会对日志做最后一道脱敏�
 | HTTP 200 但生成失败 | SSE 错误事件、请求结果、`x-request-id` 对应的日志 |
 | 429 | **按六道门顺序排**（`PROTOCOL_FACTS.md` §1），别直接怀疑配额 |
 | 出口一直 429 但没换 IP | 看 `rotation[]`：`triggered=true` 且 `rotations` 不涨 = 换 IP 失败；`last_result` 说原因 |
-| 换 IP 后还是 429 | `exit_rotation_unchanged` = ISP 发了同一个地址；或撞的是六道门里换 IP 治不好的那几道 |
+| 换 IP 后还是 429 | `exit_rotation_unchanged` = ISP 发了同一个地址；`exit_rotation_recycled` = 发来的是今天已经烧过的地址；`exit_rotation_burst*` = 撞的是共享池阵发，换 IP 治不好 |
 | 本地 400 vs 上游 400 | 耗时（ms vs 秒）+ 是否有 `prompt_gate_refused` |
 | 修改无效 | 保存/重载实际配置；监听变化需重启 |
 | 重启后用量清零 | 计数器仅在内存；持久化的是 rotation 与 ip_ledger 两个账本文件（默认开） |
 | 这个 IP 烧了多少 | `/healthz` → `ip_ledger[]`；或按保留日志的 `egress_ip` 聚合（§7） |
-| 每个 IP 的限额实测 | `exit_rotation_quota` 行的 `tokens_used` / `requests` = 撞墙瞬间账单 |
+| 每个 IP 的限额实测 | `exit_rotation_quota` 行的 `requests` = 撞墙瞬间该出口当日的调用数（`tokens_used` 是网关估算，与额度无关） |
 
 ## 6. 明确不做
 

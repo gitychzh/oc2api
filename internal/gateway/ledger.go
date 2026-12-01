@@ -28,6 +28,10 @@ import (
 // at a rotation, because a spent IP's history is exactly what explains the next
 // one. The rotation budget (rotate.go) meters live spend against a threshold;
 // this records what each address actually consumed.
+//
+// They do reset at the UTC day the allowance is charged against, which is also
+// what lets the rotator ask "has this address already been spent today?" about
+// an address the ISP just handed back.
 
 // ledgerModelWindow is one model's usage on one egress IP.
 type ledgerModelWindow struct {
@@ -43,16 +47,22 @@ type ledgerModelWindow struct {
 // interval a burn cycle occupies; the rotator's counters reset at each rotation
 // and cannot answer it.
 type ledgerIPWindow struct {
-	Exit      string                        `json:"exit"`
-	IP        string                        `json:"ip"`
-	FirstSeen string                        `json:"first_seen"`
-	LastSeen  string                        `json:"last_seen"`
-	Requests  int                           `json:"requests"`
-	In        int64                         `json:"in"`
-	Out       int64                         `json:"out"`
-	Cached    int64                         `json:"cached"`
-	Reason    int64                         `json:"reasoning"`
-	Models    map[string]*ledgerModelWindow `json:"models,omitempty"`
+	Exit string `json:"exit"`
+	IP   string `json:"ip"`
+	// FirstSeen and LastSeen bound the stretch the address served traffic.
+	// FirstSeen never resets at the UTC-day roll; LastSeen is rewritten by
+	// every recorded request.
+	FirstSeen string `json:"first_seen"`
+	LastSeen  string `json:"last_seen"`
+	// Created is when this UTC day's counters started. It is what tells the
+	// rotator whether Request is a fresh day's spend or yesterday's total.
+	Created  string                        `json:"created,omitempty"`
+	Requests int                           `json:"requests"`
+	In       int64                         `json:"in"`
+	Out      int64                         `json:"out"`
+	Cached   int64                         `json:"cached"`
+	Reason   int64                         `json:"reasoning"`
+	Models   map[string]*ledgerModelWindow `json:"models,omitempty"`
 }
 
 // ledgerSnapshot is the persisted shape. It carries counters and never message
@@ -111,12 +121,23 @@ func (l *ipLedger) Record(exit, ip, model string, usage wire.Usage) {
 			Exit:      exit,
 			IP:        ip,
 			FirstSeen: now.Format(time.RFC3339),
+			Created:   now.Format(time.RFC3339),
 			Models:    make(map[string]*ledgerModelWindow),
 		}
 		l.windows[ip] = window
 	}
 	if window.Exit == "" {
 		window.Exit = exit
+	}
+	// A window carried over from a previous UTC day describes an allowance
+	// that has already reset upstream, so its counters restart here. Only the
+	// counters: first_seen and the exit attribution stay, because "this exit
+	// was seen holding this address" is history that outlives the day.
+	if last, err := time.Parse(time.RFC3339, window.LastSeen); err == nil && windowStartOf(last.UTC()) != windowStartOf(now) {
+		window.Requests = 0
+		window.In, window.Out, window.Cached, window.Reason = 0, 0, 0, 0
+		window.Models = make(map[string]*ledgerModelWindow)
+		window.Created = now.Format(time.RFC3339)
 	}
 	window.LastSeen = now.Format(time.RFC3339)
 	window.Requests++
@@ -136,6 +157,27 @@ func (l *ipLedger) Record(exit, ip, model string, usage wire.Usage) {
 		perModel.Cached += int64(usage.Cached)
 		perModel.Reason += int64(usage.Reasoning)
 	}
+}
+
+// spentToday reports how many calls ip has already answered in the current UTC
+// day, and whether the address has been seen at all. An address that served
+// yesterday and not today reports zero: the upstream's allowance reset at UTC
+// midnight, so yesterday's calls are not evidence against it.
+func (l *ipLedger) spentToday(ip string) (requests int, seen bool) {
+	if l == nil || ip == "" {
+		return 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	window := l.windows[ip]
+	if window == nil {
+		return 0, false
+	}
+	created, err := time.Parse(time.RFC3339, window.Created)
+	if err != nil || windowStartOf(created.UTC()) != windowStartOf(l.now().UTC()) {
+		return 0, true
+	}
+	return window.Requests, true
 }
 
 // Snapshot renders every live window, most recently seen first, for the health

@@ -232,8 +232,9 @@ func (a *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handlePutConfig resolves the submitted secrets against the current ones,
-// keeps what the update omits (rotation, server key metadata, the WebUI
-// username and password hash, and reasoning when the field is absent), and
+// keeps what the update omits (rotation, egress agents, server key metadata,
+// the WebUI username and password hash, and reasoning when the field is
+// absent), and
 // hands the result to the runtime, which validates, applies and persists it.
 func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	var update ConfigUpdate
@@ -289,6 +290,15 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.ZenOAuth = latest.ZenOAuth
 		candidate.ServerKeyMetadata = latest.ServerKeyMetadata
 		candidate.Rotation = latest.Rotation
+		// Egress agents are not editable from this page — the router
+		// credentials live on the agent, and the mapping is a deployment fact.
+		// Omitting them from the candidate made every WebUI save delete them,
+		// which silently turned all four rotatable exits into plain proxies:
+		// no rotation, no budget trigger, and a burned allowance that could
+		// only wait for the UTC-day reset. Copy from latest inside the update
+		// so a concurrent `config.json` edit is preserved, not the snapshot
+		// this request started with.
+		candidate.EgressAgents = latest.EgressAgents
 		candidate.WebUI.Username = latest.WebUI.Username
 		candidate.WebUI.PasswordHash = latest.WebUI.PasswordHash
 		if update.Reasoning == nil {
