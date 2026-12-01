@@ -106,7 +106,7 @@ CI（`.github/workflows/checks.yml`）在 ubuntu 与 windows 上跑 `go vet` +
 | `internal/warp` | 进程内 Cloudflare WARP（userspace WireGuard + gVisor netstack），不需要 TUN/root |
 | `internal/oauth` / `identity` / `rotation` / `telemetry` / `admin` / `jsonutil` | 设备码 OAuth、会话身份派生、SOTA/Sweet 轮转、监控日志、管理 API、JSON 工具 |
 | `webui` | 原生 JS 无构建，`embed.FS` 打进二进制，8 个页面，4 语言 |
-| `esp32-bucket/` | 内管子项目（独立 git，主仓库 .gitignore 屏蔽）：ESP32-C3 出口桶固件 + 网关侧适配器，维护入口 `esp32-bucket/README.md` |
+| `esp32-bucket/` | 内管子项目，以 git submodule 指向 `gitychzh/esp32-bucket`：ESP32-C3 出口桶固件 + 网关侧适配器。clone 需 `--recurse-submodules` 或事后 `git submodule update --init`；维护入口 `esp32-bucket/README.md` |
 
 ## 开发规范
 

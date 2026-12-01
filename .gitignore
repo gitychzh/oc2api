@@ -22,5 +22,3 @@ test/
 .local/
 *.availability.json
 
-# Vendored subproject — own git repo, maintained separately (esp32 bucket)
-/esp32-bucket/
